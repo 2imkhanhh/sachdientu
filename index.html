@@ -39,6 +39,28 @@
     <div id="canvas-container"></div>
   </div>
 
+  <div id="narration-bar" aria-label="Trình phát thuyết trình">
+    <button id="nb-play" title="Phát / Tạm dừng thuyết trình">
+      <svg id="nb-icon-play" viewBox="0 0 24 24">
+        <polygon points="6 4 20 12 6 20 6 4"></polygon>
+      </svg>
+      <svg id="nb-icon-pause" viewBox="0 0 24 24" style="display: none;">
+        <rect x="6" y="4" width="4" height="16"></rect>
+        <rect x="14" y="4" width="4" height="16"></rect>
+      </svg>
+    </button>
+    <div id="nb-pages"></div>
+    <span id="nb-empty-msg" style="display: none;">Không có thuyết trình</span>
+    <input type="range" id="nb-seek" min="0" max="100" step="0.1" value="0" title="Tua thời gian">
+    <span id="nb-time">0:00 / 0:00</span>
+    <button id="nb-close" title="Đóng trình phát">
+      <svg viewBox="0 0 24 24">
+        <line x1="18" y1="6" x2="6" y2="18"></line>
+        <line x1="6" y1="6" x2="18" y2="18"></line>
+      </svg>
+    </button>
+  </div>
+
   <div id="toolbar">
     <button id="tb-prev" title="Trang trước">
       <svg viewBox="0 0 24 24">
@@ -46,7 +68,7 @@
       </svg>
     </button>
     <div class="page-info">
-      <input type="text" id="page-input" value="1"> / <span id="total-pages">12</span>
+      <input type="text" id="page-input" value="1"> / <span id="total-pages">11</span>
     </div>
     <button id="tb-next" title="Trang sau">
       <svg viewBox="0 0 24 24">
@@ -56,7 +78,15 @@
 
     <div class="divider"></div>
 
-    <button id="btn-sound" title="Bật/Tắt âm thanh">
+    <button id="btn-narration" title="Nghe thuyết trình">
+      <svg id="icon-narration-play" viewBox="0 0 24 24">
+        <path d="M3 18v-6a9 9 0 0 1 18 0v6"></path>
+        <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3z"></path>
+        <path d="M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"></path>
+      </svg>
+    </button>
+
+    <button id="btn-sound" title="Bật/Tắt âm thanh lật trang">
       <svg id="icon-sound-on" viewBox="0 0 24 24">
         <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
         <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
@@ -105,8 +135,8 @@
   <script src="page-flip.browser.min.js"></script>
   <script>
     (function () {
-      var NUM_PAGES = 12;
-      var PAGE_ASPECT = 600 / 384; // height / width
+      var NUM_PAGES = 11;
+      var PAGE_ASPECT = 1754 / 1240; // height / width
 
       var container = document.getElementById('canvas-container');
       var thumbContainer = document.getElementById('thumbnail-container');
@@ -126,7 +156,7 @@
       function calcPageDimensions() {
         var vw = window.innerWidth;
         var vh = window.innerHeight;
-        var maxH = Math.max(240, vh - 82);
+        var maxH = Math.max(240, vh - 130);
         var maxW = isMobile ? Math.max(200, vw - 40) : Math.max(240, (vw - 160) / 2);
 
         var w = maxW;
@@ -214,6 +244,7 @@
           var currentPage = e.data;
           pageInput.value = currentPage + 1;
           updateBookCenterOffset(currentPage);
+          syncNarrationOnFlip(currentPage);
         });
       }
 
@@ -278,6 +309,200 @@
         iconOn.style.display = isSoundEnabled ? 'block' : 'none';
         iconOff.style.display = isSoundEnabled ? 'none' : 'block';
       };
+
+      // AI Narration player
+      var MAX_AUDIO_PAGE = 10;
+      var narrationAudio = new Audio();
+      narrationAudio.preload = 'metadata';
+
+      var narrationBar = document.getElementById('narration-bar');
+      var btnNarration = document.getElementById('btn-narration');
+      var nbPlay = document.getElementById('nb-play');
+      var nbIconPlay = document.getElementById('nb-icon-play');
+      var nbIconPause = document.getElementById('nb-icon-pause');
+      var nbPages = document.getElementById('nb-pages');
+      var nbEmptyMsg = document.getElementById('nb-empty-msg');
+      var nbSeek = document.getElementById('nb-seek');
+      var nbTime = document.getElementById('nb-time');
+      var nbClose = document.getElementById('nb-close');
+
+      var isNarrationPlaying = false;
+      var isSeeking = false;
+      var currentQueue = [];
+      var currentQueueIdx = 0;
+      var activeAudioPage = null;
+
+      function formatAudioTime(sec) {
+        if (!isFinite(sec) || sec < 0) return '0:00';
+        var m = Math.floor(sec / 60);
+        var s = Math.floor(sec % 60);
+        return m + ':' + (s < 10 ? '0' + s : s);
+      }
+
+      function getAudioSrc(pageNum) {
+        return 'audio/page' + (pageNum < 10 ? '0' + pageNum : pageNum) + '.m4a';
+      }
+
+      function getQueueForPageIndex(pageIndex) {
+        var orientation = (pageFlipObj && pageFlipObj.getOrientation)
+          ? pageFlipObj.getOrientation()
+          : (isMobile ? 'portrait' : 'landscape');
+
+        if (orientation === 'portrait') {
+          var singlePage = pageIndex + 1;
+          return (singlePage >= 1 && singlePage <= MAX_AUDIO_PAGE) ? [singlePage] : [];
+        }
+
+        if (pageIndex === 0) return [1];
+        var leftPage = (pageIndex % 2 === 1) ? pageIndex + 1 : pageIndex;
+        var rightPage = leftPage + 1;
+        var queue = [];
+        if (leftPage >= 1 && leftPage <= MAX_AUDIO_PAGE) queue.push(leftPage);
+        if (rightPage <= MAX_AUDIO_PAGE) queue.push(rightPage);
+        return queue;
+      }
+
+      function updatePlayStateUI() {
+        var playing = !narrationAudio.paused && !narrationAudio.ended && activeAudioPage !== null;
+        nbIconPlay.style.display = playing ? 'none' : 'block';
+        nbIconPause.style.display = playing ? 'block' : 'none';
+        btnNarration.classList.toggle('active', narrationBar.classList.contains('active'));
+      }
+
+      function renderQueuePills() {
+        nbPages.innerHTML = '';
+        var hasAudio = currentQueue.length > 0;
+        nbEmptyMsg.style.display = hasAudio ? 'none' : 'inline';
+        nbSeek.style.display = hasAudio ? 'block' : 'none';
+        nbTime.style.display = hasAudio ? 'inline' : 'none';
+        nbPlay.style.display = hasAudio ? 'flex' : 'none';
+
+        currentQueue.forEach(function (pageNum, idx) {
+          var pill = document.createElement('button');
+          pill.className = 'nb-page-pill' + (pageNum === activeAudioPage ? ' active' : '');
+          pill.textContent = 'Trang ' + pageNum;
+          pill.title = 'Đọc thuyết trình trang ' + pageNum;
+          pill.onclick = function () {
+            currentQueueIdx = idx;
+            isNarrationPlaying = true;
+            loadAudioPage(pageNum, true);
+          };
+          nbPages.appendChild(pill);
+        });
+      }
+
+      function loadAudioPage(pageNum, autoPlay) {
+        activeAudioPage = pageNum;
+        narrationAudio.src = getAudioSrc(pageNum);
+        narrationAudio.currentTime = 0;
+        nbSeek.value = 0;
+        nbTime.textContent = '0:00 / 0:00';
+        renderQueuePills();
+        if (autoPlay) {
+          narrationAudio.play().catch(function () {
+            isNarrationPlaying = false;
+            updatePlayStateUI();
+          });
+        } else {
+          updatePlayStateUI();
+        }
+      }
+
+      function syncNarrationOnFlip(pageIndex) {
+        if (!narrationBar.classList.contains('active')) return;
+        currentQueue = getQueueForPageIndex(pageIndex);
+        currentQueueIdx = 0;
+        if (currentQueue.length > 0) {
+          loadAudioPage(currentQueue[0], isNarrationPlaying);
+        } else {
+          narrationAudio.pause();
+          activeAudioPage = null;
+          isNarrationPlaying = false;
+          renderQueuePills();
+          updatePlayStateUI();
+        }
+      }
+
+      function toggleNarration() {
+        var isBarOpen = narrationBar.classList.contains('active');
+        var pageIndex = pageFlipObj ? pageFlipObj.getCurrentPageIndex() : 0;
+
+        if (!isBarOpen) {
+          narrationBar.classList.add('active');
+          currentQueue = getQueueForPageIndex(pageIndex);
+          currentQueueIdx = 0;
+          if (currentQueue.length > 0) {
+            isNarrationPlaying = true;
+            loadAudioPage(currentQueue[0], true);
+          } else {
+            activeAudioPage = null;
+            isNarrationPlaying = false;
+            renderQueuePills();
+            updatePlayStateUI();
+          }
+          return;
+        }
+
+        if (currentQueue.length === 0) return;
+
+        if (narrationAudio.paused) {
+          isNarrationPlaying = true;
+          narrationAudio.play().catch(function () {
+            isNarrationPlaying = false;
+            updatePlayStateUI();
+          });
+        } else {
+          isNarrationPlaying = false;
+          narrationAudio.pause();
+        }
+      }
+
+      btnNarration.onclick = toggleNarration;
+      nbPlay.onclick = toggleNarration;
+
+      nbClose.onclick = function () {
+        narrationAudio.pause();
+        narrationAudio.currentTime = 0;
+        isNarrationPlaying = false;
+        activeAudioPage = null;
+        narrationBar.classList.remove('active');
+        updatePlayStateUI();
+      };
+
+      narrationAudio.addEventListener('play', updatePlayStateUI);
+      narrationAudio.addEventListener('pause', updatePlayStateUI);
+
+      narrationAudio.addEventListener('loadedmetadata', function () {
+        nbSeek.max = isFinite(narrationAudio.duration) ? narrationAudio.duration : 100;
+        nbTime.textContent = formatAudioTime(narrationAudio.currentTime) + ' / ' + formatAudioTime(narrationAudio.duration);
+      });
+
+      narrationAudio.addEventListener('timeupdate', function () {
+        if (!isSeeking) {
+          nbSeek.value = narrationAudio.currentTime;
+        }
+        nbTime.textContent = formatAudioTime(narrationAudio.currentTime) + ' / ' + formatAudioTime(narrationAudio.duration);
+      });
+
+      nbSeek.addEventListener('input', function () {
+        isSeeking = true;
+        nbTime.textContent = formatAudioTime(parseFloat(nbSeek.value)) + ' / ' + formatAudioTime(narrationAudio.duration);
+      });
+
+      nbSeek.addEventListener('change', function () {
+        narrationAudio.currentTime = parseFloat(nbSeek.value);
+        isSeeking = false;
+      });
+
+      narrationAudio.addEventListener('ended', function () {
+        if (currentQueueIdx + 1 < currentQueue.length) {
+          currentQueueIdx++;
+          loadAudioPage(currentQueue[currentQueueIdx], true);
+          return;
+        }
+        isNarrationPlaying = false;
+        updatePlayStateUI();
+      });
     })();
   </script>
 </body>
